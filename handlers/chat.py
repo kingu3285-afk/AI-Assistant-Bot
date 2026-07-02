@@ -1,8 +1,12 @@
 """
 Chat handler — handles free-form text messages in the default state.
 
-Maintains per-user conversation history (up to MAX_HISTORY turns) in memory.
-Supports /reset to wipe history.
+Fixes for freezing / hanging:
+  - Per-user asyncio.Lock  → only one request per user at a time; second message
+    while first is processing gets a "wait" notice instead of queuing up.
+  - Hard 20-second timeout  → if Pollinations is slow/rate-limited, user gets a
+    friendly retry message instead of an infinite wait.
+  - History trimmed to 6 turns (12 messages) → smaller payloads, faster responses.
 """
 
 import asyncio
@@ -24,10 +28,14 @@ from utils.subscription import (
 logger = logging.getLogger(__name__)
 router = Router(name="chat_handler")
 
-MAX_HISTORY_TURNS = 8  # 8 exchanges = 16 messages stored
+MAX_HISTORY_TURNS = 6                     # 6 exchanges = 12 messages
+REPLY_TIMEOUT_SECONDS = 20               # hard cap per request
+
 _user_history: dict[int, deque] = defaultdict(
     lambda: deque(maxlen=MAX_HISTORY_TURNS * 2)
 )
+# One lock per user — prevents concurrent requests from the same user
+_user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 
 @router.message(Command("reset"))
@@ -52,23 +60,56 @@ async def handle_chat(message: Message, bot: Bot) -> None:
 
     uid = message.from_user.id
     user_text = message.text.strip()
+    lock = _user_locks[uid]
 
-    # Keep showing "typing…" while we wait for the API
+    # If already processing a request for this user, tell them to wait
+    if lock.locked():
+        await message.answer("⏳ لحظة، لا تزال رسالتك السابقة قيد المعالجة…")
+        return
+
     async def _keep_typing() -> None:
         while True:
-            await message.bot.send_chat_action(
-                chat_id=message.chat.id, action="typing"
-            )
+            try:
+                await message.bot.send_chat_action(
+                    chat_id=message.chat.id, action="typing"
+                )
+            except Exception:
+                pass
             await asyncio.sleep(4)
 
-    typing_task = asyncio.create_task(_keep_typing())
+    async with lock:
+        typing_task = asyncio.create_task(_keep_typing())
+        reply: str | None = None
 
-    try:
-        history = _user_history[uid]
-        history.append({"role": "user", "content": user_text})
-        reply = await generate_reply(list(history))
-        history.append({"role": "assistant", "content": reply})
-    finally:
-        typing_task.cancel()
+        try:
+            history = _user_history[uid]
+            history.append({"role": "user", "content": user_text})
 
-    await message.answer(f"🤖 {reply}")
+            reply = await asyncio.wait_for(
+                generate_reply(list(history)),
+                timeout=REPLY_TIMEOUT_SECONDS,
+            )
+            history.append({"role": "assistant", "content": reply})
+
+        except asyncio.TimeoutError:
+            # Remove the user message we optimistically appended
+            if history and history[-1]["role"] == "user":
+                history.pop()
+            logger.warning("Reply timeout for user %d", uid)
+            reply = None
+
+        except Exception:
+            if history and history[-1]["role"] == "user":
+                history.pop()
+            logger.exception("Unexpected error for user %d", uid)
+            reply = None
+
+        finally:
+            typing_task.cancel()
+
+    if reply:
+        await message.answer(f"🤖 {reply}")
+    else:
+        await message.answer(
+            "⚠️ الخادم مشغول الآن، حاول مرة ثانية بعد لحظة 🙏"
+        )
