@@ -9,7 +9,7 @@ provided for the platform's startup check.
 import asyncio
 import logging
 import os
-import re as _re
+import secrets
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher
@@ -26,9 +26,33 @@ PORT = int(os.environ.get("PORT", 6000))
 BASE_PATH = "/api"
 WEBHOOK_PATH = f"{BASE_PATH}/webhook"
 
-# Sanitise the secret so it only contains allowed chars (A-Z a-z 0-9 _ -)
-_raw_secret = os.environ.get("SESSION_SECRET", "artify-webhook-secret-2026")
-WEBHOOK_SECRET = _re.sub(r"[^A-Za-z0-9_-]", "", _raw_secret)[:256] or "artify-webhook-2026"
+
+def _get_webhook_secret() -> str:
+    """
+    Return a strong webhook secret.
+
+    Priority:
+    1. SESSION_SECRET env var (if set and at least 32 chars after stripping
+       characters that Telegram doesn't allow)
+    2. A cryptographically random 64-hex-char secret generated at startup
+       (rotates on every deploy — acceptable because Telegram re-registers the
+       webhook on startup anyway)
+    """
+    import re
+    raw = os.environ.get("SESSION_SECRET", "")
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", raw)[:256]
+    if len(cleaned) >= 32:
+        return cleaned
+    # Generate a secure random secret for this run
+    generated = secrets.token_hex(32)
+    logging.getLogger(__name__).warning(
+        "SESSION_SECRET not set or too short — using a per-run random webhook secret. "
+        "Set SESSION_SECRET (≥32 chars, A-Z a-z 0-9 _ -) in Secrets for a stable value."
+    )
+    return generated
+
+
+WEBHOOK_SECRET = _get_webhook_secret()
 
 
 def _get_webhook_url() -> str:
@@ -67,8 +91,8 @@ async def main() -> None:
 
     dp = Dispatcher(storage=MemoryStorage())
 
-    # Router order matters — admin first so /admin and /broadcast
-    # are handled before the catch-all chat router.
+    # Router order matters — admin first so /admin and /broadcast are matched
+    # before the catch-all chat router.
     dp.include_router(admin.router)
     dp.include_router(common.router)
     dp.include_router(generate.router)

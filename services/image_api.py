@@ -3,14 +3,19 @@ Image service — generation and editing via Pollinations AI (100% free, no API 
 
 Generation:  GET  https://image.pollinations.ai/prompt/{prompt}
 Editing:     GET  https://image.pollinations.ai/prompt/{prompt}?image={url}
+
+For image-to-image, we proxy the user's Telegram photo through a temporary
+anonymous file host (0x0.st) so that the bot token is never exposed to any
+third-party service.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import random
 import re
 import urllib.parse
-import asyncio
 
 import aiohttp
 
@@ -18,7 +23,7 @@ from config import POLLINATIONS_BASE_URL
 
 logger = logging.getLogger(__name__)
 
-# ── Quality suffix appended to every prompt ────────────────────────────────────
+# ── Quality suffix ─────────────────────────────────────────────────────────────
 VISUAL_SYSTEM_INSTRUCTION = (
     "As a visual scene expert: interpret the following as a photorealistic image "
     "description, focus only on visual elements, ignore non-visual words"
@@ -69,7 +74,6 @@ ARABIC_SPLIT_PATTERN = re.compile(
     r"\s+و(?=\S)|\s+و\s+|\s+مع\s+|\s+وكذلك\s+|\s+إلى\s+جانب\s+|\s+بجانب\s+|[،,]\s*"
 )
 
-# ── City / landmark dictionary ─────────────────────────────────────────────────
 CITY_LANDMARKS: dict[str, str] = {
     "الرياض": "Riyadh city skyline with Kingdom Centre Tower, Al Faisaliah Tower at night",
     "جدة": "Jeddah waterfront Corniche with King Fahd Fountain and Al-Balad at sunset",
@@ -168,8 +172,9 @@ async def _get_session() -> aiohttp.ClientSession:
     global _session
     async with _session_lock:
         if _session is None or _session.closed:
-            timeout = aiohttp.ClientTimeout(total=90, connect=15)
-            _session = aiohttp.ClientSession(timeout=timeout)
+            _session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=90, connect=15)
+            )
     return _session
 
 
@@ -291,13 +296,13 @@ def detect_and_rewrite(user_prompt: str) -> tuple[str, str]:
     if ba_match:
         subject_raw = (ba_match.group(1) or "").strip()
         transform_raw = (ba_match.group(2) or "").strip()
-        logger.info("Before/after pattern detected | subject=[%s] transform=[%s]", subject_raw, transform_raw)
+        logger.info("Before/after detected | subject=[%s] transform=[%s]", subject_raw, transform_raw)
         return rewrite_before_after(subject_raw, transform_raw), "before_after"
 
     vs_match = VERSUS_PATTERN.match(stripped)
     if vs_match:
         left, right = vs_match.group(1).strip(), vs_match.group(2).strip()
-        logger.info("Versus pattern detected: [%s] vs [%s]", left, right)
+        logger.info("Versus detected: [%s] vs [%s]", left, right)
         return rewrite_versus(left, right), "versus"
 
     return "", "normal"
@@ -325,6 +330,36 @@ def build_prompt(user_prompt: str) -> str:
     return f"{VISUAL_SYSTEM_INSTRUCTION}. {core}, {QUALITY_SUFFIX}"
 
 
+# ── Secure image proxy ─────────────────────────────────────────────────────────
+
+async def upload_to_temp_host(image_bytes: bytes) -> str | None:
+    """
+    Upload image bytes to 0x0.st (anonymous, short-lived) and return a clean
+    public URL that contains no bot credentials.
+
+    Returns None if the upload fails; callers should fall back to generation
+    without an image reference in that case.
+    """
+    session = await _get_session()
+    try:
+        data = aiohttp.FormData()
+        data.add_field("file", image_bytes, filename="photo.jpg", content_type="image/jpeg")
+        async with session.post(
+            "https://0x0.st",
+            data=data,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            if resp.status == 200:
+                url = (await resp.text()).strip()
+                if url.startswith("https://"):
+                    logger.info("Temp host upload OK → %s", url)
+                    return url
+            logger.warning("Temp host upload failed: HTTP %s", resp.status)
+    except Exception:
+        logger.exception("Failed to upload image to temp host")
+    return None
+
+
 # ── Public API ─────────────────────────────────────────────────────────────────
 
 class ImageGenerationError(Exception):
@@ -335,27 +370,36 @@ async def generate_image(
     prompt: str,
     width: int = 1024,
     height: int = 1024,
-    reference_image_url: str | None = None,
+    reference_image_bytes: bytes | None = None,
 ) -> bytes:
     """
     Generate (or edit) an image via Pollinations.
 
-    When ``reference_image_url`` is provided the API applies the prompt as an
-    edit/style instruction on top of that image (image-to-image).
+    When ``reference_image_bytes`` are provided the image is first uploaded to
+    an anonymous temp host to obtain a clean, token-free URL that is then
+    passed to Pollinations as the ``image`` parameter.  The bot token is never
+    sent to any external service.
     """
     final_prompt = build_prompt(prompt)
     encoded_prompt = urllib.parse.quote(final_prompt)
+    seed = random.randint(1, 999_999)
 
-    params = f"width={width}&height={height}&nologo=true&enhance=true&seed={_random_seed()}"
-    if reference_image_url:
-        encoded_ref = urllib.parse.quote(reference_image_url, safe="")
-        params += f"&image={encoded_ref}"
+    params = f"width={width}&height={height}&nologo=true&enhance=true&seed={seed}"
+
+    if reference_image_bytes:
+        temp_url = await upload_to_temp_host(reference_image_bytes)
+        if temp_url:
+            encoded_ref = urllib.parse.quote(temp_url, safe="")
+            params += f"&image={encoded_ref}"
+            logger.info("Image edit mode — reference via temp host")
+        else:
+            logger.warning("Temp upload failed — falling back to generation-only mode")
 
     request_url = f"{POLLINATIONS_BASE_URL}/{encoded_prompt}?{params}"
-    logger.info("Image request | prompt=%s… | edit=%s", prompt[:60], bool(reference_image_url))
+    logger.info("Image request | prompt=%.60s… | seed=%d", prompt, seed)
 
+    session = await _get_session()
     try:
-        session = await _get_session()
         async with session.get(request_url) as response:
             if response.status != 200:
                 logger.error("Pollinations HTTP %s", response.status)
@@ -374,9 +418,3 @@ async def generate_image(
     except Exception as e:
         logger.exception("Unexpected error")
         raise ImageGenerationError(f"Unexpected error: {e}") from e
-
-
-def _random_seed() -> int:
-    """Return a random seed so identical prompts get different images."""
-    import random
-    return random.randint(1, 999_999)

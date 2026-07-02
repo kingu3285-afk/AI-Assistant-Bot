@@ -5,9 +5,13 @@ Commands:
   /generate  — prompts the user for a description, then generates an image
   /imagine   — alias for /generate
 
-Photo messages:
-  If the user includes a caption → treat caption as the edit instruction immediately.
-  If no caption → enter EditImageStates.waiting_for_instruction and ask for one.
+Photo messages (in default state):
+  Caption present → treat it as the edit instruction immediately.
+  No caption      → enter EditImageStates.waiting_for_instruction.
+
+Security note: Telegram photo bytes are downloaded server-side and passed
+directly to the image service.  The bot token is never sent to any external
+party.
 """
 
 import logging
@@ -20,7 +24,6 @@ from aiogram.enums import ChatAction
 from aiogram.types import Message, BufferedInputFile
 
 import utils.stats as stats
-from config import BOT_TOKEN
 from services.image_api import generate_image, ImageGenerationError, is_arabic
 from utils.states import GenerateImageStates, EditImageStates
 from utils.subscription import (
@@ -31,9 +34,6 @@ from utils.subscription import (
 
 logger = logging.getLogger(__name__)
 router = Router(name="generate_handler")
-
-# Telegram CDN URL template for downloading files
-_TELEGRAM_FILE_URL = "https://api.telegram.org/file/bot{token}/{path}"
 
 
 async def _require_subscription(message: Message, bot: Bot) -> bool:
@@ -47,13 +47,24 @@ async def _require_subscription(message: Message, bot: Bot) -> bool:
     return True
 
 
+async def _download_photo(message: Message, bot: Bot) -> bytes | None:
+    """Download the highest-resolution photo from a message. Returns None on failure."""
+    try:
+        photo = message.photo[-1]
+        file_info = await bot.get_file(photo.file_id)
+        buf = await bot.download_file(file_info.file_path)
+        return buf.read()
+    except Exception:
+        logger.exception("Failed to download photo for user %d", message.from_user.id)
+        return None
+
+
 # ── /generate and /imagine ─────────────────────────────────────────────────────
 
 @router.message(Command("generate", "imagine"))
 async def cmd_generate(message: Message, state: FSMContext, bot: Bot) -> None:
     if not await _require_subscription(message, bot):
         return
-
     await message.answer(
         "🎨 رائع! أرسل لي وصفاً للصورة التي تريد توليدها.\n\n"
         "<i>مثال: مدينة مستقبلية تحت المطر، إضاءة نيون، جودة سينمائية</i>\n\n"
@@ -67,38 +78,33 @@ async def process_generate_prompt(message: Message, state: FSMContext, bot: Bot)
     if not await _require_subscription(message, bot):
         await state.clear()
         return
-
     prompt = message.text.strip()
     if len(prompt) < 3:
         await message.answer("⚠️ الوصف قصير جداً. أرسل على الأقل 3 أحرف.")
         return
-
-    await _do_generate(message, state, prompt, reference_url=None)
+    await _do_generate(message, state, prompt, reference_bytes=None)
 
 
 # ── Photo editing ──────────────────────────────────────────────────────────────
 
 @router.message(StateFilter(default_state), F.photo)
 async def handle_photo(message: Message, state: FSMContext, bot: Bot) -> None:
-    """User sent a photo in default state — start the editing flow."""
+    """User sent a photo — start the editing flow."""
     if not await _require_subscription(message, bot):
         return
 
-    # Get the highest-resolution version of the photo
-    photo = message.photo[-1]
-    file_info = await bot.get_file(photo.file_id)
-    telegram_url = _TELEGRAM_FILE_URL.format(
-        token=BOT_TOKEN, path=file_info.file_path
-    )
+    image_bytes = await _download_photo(message, bot)
+    if image_bytes is None:
+        await message.answer("❌ تعذّر تحميل الصورة. حاول مجدداً.")
+        return
 
     caption = (message.caption or "").strip()
-
     if caption:
-        # Caption was provided inline — edit immediately
-        await _do_generate(message, state, caption, reference_url=telegram_url)
+        # Caption provided inline — edit immediately
+        await _do_generate(message, state, caption, reference_bytes=image_bytes)
     else:
-        # No caption — ask for editing instruction
-        await state.update_data(telegram_image_url=telegram_url)
+        # No caption — store bytes in FSM state and ask for instruction
+        await state.update_data(image_bytes=image_bytes)
         await state.set_state(EditImageStates.waiting_for_instruction)
         await message.answer(
             "✏️ وصلتني الصورة! الآن أخبرني ماذا تريد أن أفعل بها:\n\n"
@@ -111,15 +117,13 @@ async def process_edit_instruction(message: Message, state: FSMContext, bot: Bot
     if not await _require_subscription(message, bot):
         await state.clear()
         return
-
     instruction = message.text.strip()
     if len(instruction) < 3:
         await message.answer("⚠️ وصف التعديل قصير جداً. أرسل على الأقل 3 أحرف.")
         return
-
     data = await state.get_data()
-    telegram_url = data.get("telegram_image_url")
-    await _do_generate(message, state, instruction, reference_url=telegram_url)
+    image_bytes: bytes | None = data.get("image_bytes")
+    await _do_generate(message, state, instruction, reference_bytes=image_bytes)
 
 
 # ── Shared generation logic ────────────────────────────────────────────────────
@@ -128,10 +132,10 @@ async def _do_generate(
     message: Message,
     state: FSMContext,
     prompt: str,
-    reference_url: str | None,
+    reference_bytes: bytes | None,
 ) -> None:
     lang_note = "🌐 تم اكتشاف وصف عربي وسيتم معالجته تلقائياً." if is_arabic(prompt) else ""
-    mode_note = "✏️ جاري تعديل صورتك…" if reference_url else "⏳ جاري توليد الصورة…"
+    mode_note = "✏️ جاري تعديل صورتك…" if reference_bytes else "⏳ جاري توليد الصورة…"
     status_text = f"{mode_note}{chr(10) + lang_note if lang_note else ''}"
 
     status_message = await message.answer(status_text)
@@ -143,11 +147,11 @@ async def _do_generate(
 
     try:
         image_bytes = await generate_image(
-            prompt, reference_image_url=reference_url
+            prompt, reference_image_bytes=reference_bytes
         )
         photo_file = BufferedInputFile(image_bytes, filename="artify_ai.png")
+        mode_label = "تعديل الصورة" if reference_bytes else "الصورة المولّدة"
 
-        mode_label = "تعديل الصورة" if reference_url else "الصورة المولّدة"
         await message.answer_photo(
             photo=photo_file,
             caption=(
@@ -158,7 +162,7 @@ async def _do_generate(
             ),
         )
 
-        if reference_url:
+        if reference_bytes:
             stats.images_edited += 1
         else:
             stats.images_generated += 1
