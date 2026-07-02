@@ -13,6 +13,7 @@ paths = ["/api"]
 run = "/home/runner/workspace/.venv/bin/python /home/runner/workspace/bot.py"
 
 [services.production]
+deploymentTarget = "vm"
 
 [services.production.run]
 args = ["/home/runner/workspace/.venv/bin/python", "/home/runner/workspace/bot.py"]
