@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: tec-store-ai-bot
+    env: python
+    region: frankfurt          # أقرب منطقة للسعودية — غيّرها لـ singapore إذا تريد آسيا
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false            # ← ستضيفه يدوياً من لوحة Render
+      - key: SESSION_SECRET
+        sync: false            # ← اختياري، للـ webhook secret
+      - key: ADMIN_ID
+        sync: false            # ← اختياري، ID الأدمن
