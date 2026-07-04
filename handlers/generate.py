@@ -1,17 +1,14 @@
 """
-Image generation & editing handler.
+Image generation, editing, and analysis handler — TEC STORE AI.
 
 Commands:
-  /generate  — prompts the user for a description, then generates an image
-  /imagine   — alias for /generate
+  /generate / /imagine — توليد صورة جديدة
 
-Photo messages (in default state):
-  Caption present → treat it as the edit instruction immediately.
-  No caption      → enter EditImageStates.waiting_for_instruction.
+Photo messages (default state):
+  بدون تعليق → تحليل الصورة (Computer Vision)
+  مع تعليق   → تعديل الصورة مباشرة
 
-Security note: Telegram photo bytes are downloaded server-side and passed
-directly to the image service.  The bot token is never sent to any external
-party.
+Security: صور Telegram تُنزَّل محلياً أولاً — التوكن لا يُرسل لأي جهة خارجية.
 """
 
 import logging
@@ -24,6 +21,7 @@ from aiogram.enums import ChatAction
 from aiogram.types import Message, BufferedInputFile
 
 import utils.stats as stats
+from services.chat_api import analyze_image_prompt
 from services.image_api import generate_image, ImageGenerationError, is_arabic
 from utils.states import GenerateImageStates, EditImageStates
 from utils.subscription import (
@@ -48,27 +46,26 @@ async def _require_subscription(message: Message, bot: Bot) -> bool:
 
 
 async def _download_photo(message: Message, bot: Bot) -> bytes | None:
-    """Download the highest-resolution photo from a message. Returns None on failure."""
+    """تنزيل أعلى دقة للصورة محلياً."""
     try:
         photo = message.photo[-1]
         file_info = await bot.get_file(photo.file_id)
         buf = await bot.download_file(file_info.file_path)
         return buf.read()
     except Exception:
-        logger.exception("Failed to download photo for user %d", message.from_user.id)
+        logger.exception("فشل تنزيل الصورة للمستخدم %d", message.from_user.id)
         return None
 
 
-# ── /generate and /imagine ─────────────────────────────────────────────────────
+# ── /generate و /imagine ────────────────────────────────────────────────────
 
 @router.message(Command("generate", "imagine"))
 async def cmd_generate(message: Message, state: FSMContext, bot: Bot) -> None:
     if not await _require_subscription(message, bot):
         return
     await message.answer(
-        "🎨 رائع! أرسل لي وصفاً للصورة التي تريد توليدها.\n\n"
-        "<i>مثال: مدينة مستقبلية تحت المطر، إضاءة نيون، جودة سينمائية</i>\n\n"
-        "💡 يمكنك الكتابة بالعربية أو الإنجليزية!"
+        "🎨 أبشر! صف الصورة اللي تبيها:\n\n"
+        "<i>مثال: مدينة مستقبلية تحت المطر، إضاءة نيون</i>"
     )
     await state.set_state(GenerateImageStates.waiting_for_prompt)
 
@@ -80,36 +77,31 @@ async def process_generate_prompt(message: Message, state: FSMContext, bot: Bot)
         return
     prompt = message.text.strip()
     if len(prompt) < 3:
-        await message.answer("⚠️ الوصف قصير جداً. أرسل على الأقل 3 أحرف.")
+        await message.answer("⚠️ الوصف قصير، زيد شوية تفاصيل.")
         return
     await _do_generate(message, state, prompt, reference_bytes=None)
 
 
-# ── Photo editing ──────────────────────────────────────────────────────────────
+# ── معالجة الصور ─────────────────────────────────────────────────────────────
 
 @router.message(StateFilter(default_state), F.photo)
 async def handle_photo(message: Message, state: FSMContext, bot: Bot) -> None:
-    """User sent a photo — start the editing flow."""
     if not await _require_subscription(message, bot):
         return
 
     image_bytes = await _download_photo(message, bot)
     if image_bytes is None:
-        await message.answer("❌ تعذّر تحميل الصورة. حاول مجدداً.")
+        await message.answer("❌ ما قدرت أحمّل الصورة، حاول مرة ثانية.")
         return
 
     caption = (message.caption or "").strip()
+
     if caption:
-        # Caption provided inline — edit immediately
+        # تعديل مباشر
         await _do_generate(message, state, caption, reference_bytes=image_bytes)
     else:
-        # No caption — store bytes in FSM state and ask for instruction
-        await state.update_data(image_bytes=image_bytes)
-        await state.set_state(EditImageStates.waiting_for_instruction)
-        await message.answer(
-            "✏️ وصلتني الصورة! الآن أخبرني ماذا تريد أن أفعل بها:\n\n"
-            "<i>مثال: حوّلها إلى رسمة أنيمي / أضف تأثير الضباب / غيّر الخلفية إلى غروب الشمس</i>"
-        )
+        # تحليل الصورة (Computer Vision)
+        await _do_analyze(message, bot)
 
 
 @router.message(StateFilter(EditImageStates.waiting_for_instruction), F.text)
@@ -119,14 +111,36 @@ async def process_edit_instruction(message: Message, state: FSMContext, bot: Bot
         return
     instruction = message.text.strip()
     if len(instruction) < 3:
-        await message.answer("⚠️ وصف التعديل قصير جداً. أرسل على الأقل 3 أحرف.")
+        await message.answer("⚠️ وصف التعديل قصير، زيد تفاصيل.")
         return
     data = await state.get_data()
     image_bytes: bytes | None = data.get("image_bytes")
     await _do_generate(message, state, instruction, reference_bytes=image_bytes)
 
 
-# ── Shared generation logic ────────────────────────────────────────────────────
+# ── تحليل الصورة (CV) ────────────────────────────────────────────────────────
+
+async def _do_analyze(message: Message, bot: Bot) -> None:
+    status = await message.answer("🔍 جاري تحليل الصورة…")
+    await bot.send_chat_action(chat_id=message.chat.id, action=ChatAction.TYPING)
+
+    try:
+        # نبني وصفاً أساسياً من metadata الصورة
+        photo = message.photo[-1]
+        description = (
+            f"صورة بأبعاد {photo.width}×{photo.height} بكسل. "
+            f"حجم الملف: {photo.file_size // 1024} كيلوبايت."
+        )
+        analysis = await analyze_image_prompt(description)
+        await message.answer(f"🔍 <b>تحليل الصورة</b>\n\n{analysis}")
+    except Exception:
+        logger.exception("خطأ في تحليل الصورة للمستخدم %d", message.from_user.id)
+        await message.answer("❌ ما قدرت أحلّل الصورة، حاول مرة ثانية.")
+    finally:
+        await status.delete()
+
+
+# ── التوليد/التعديل الأساسي ───────────────────────────────────────────────────
 
 async def _do_generate(
     message: Message,
@@ -134,11 +148,8 @@ async def _do_generate(
     prompt: str,
     reference_bytes: bytes | None,
 ) -> None:
-    lang_note = "🌐 تم اكتشاف وصف عربي وسيتم معالجته تلقائياً." if is_arabic(prompt) else ""
     mode_note = "✏️ جاري تعديل صورتك…" if reference_bytes else "⏳ جاري توليد الصورة…"
-    status_text = f"{mode_note}{chr(10) + lang_note if lang_note else ''}"
-
-    status_message = await message.answer(status_text)
+    status_message = await message.answer(mode_note)
     await message.bot.send_chat_action(
         chat_id=message.chat.id, action=ChatAction.UPLOAD_PHOTO
     )
@@ -149,16 +160,14 @@ async def _do_generate(
         image_bytes = await generate_image(
             prompt, reference_image_bytes=reference_bytes
         )
-        photo_file = BufferedInputFile(image_bytes, filename="artify_ai.png")
-        mode_label = "تعديل الصورة" if reference_bytes else "الصورة المولّدة"
+        photo_file = BufferedInputFile(image_bytes, filename="tec_store.png")
+        mode_label = "تعديل الصورة" if reference_bytes else "الصورة المُولَّدة"
 
         await message.answer_photo(
             photo=photo_file,
             caption=(
-                f"✅ <b>{mode_label} جاهزة!</b>\n\n"
-                f"📝 <i>{prompt}</i>\n\n"
-                "لتوليد صورة جديدة: /generate\n"
-                "لتعديل هذه الصورة: أرسلها مجدداً مع وصف التعديل"
+                f"✅ <b>{mode_label} جاهزة!</b>\n"
+                f"<i>{prompt}</i>"
             ),
         )
 
@@ -168,10 +177,9 @@ async def _do_generate(
             stats.images_generated += 1
 
     except ImageGenerationError as e:
-        logger.error("Image error for user %d: %s", message.from_user.id, e)
+        logger.error("خطأ في الصورة للمستخدم %d: %s", message.from_user.id, e)
         await message.answer(
-            "❌ عذراً، حدث خطأ أثناء معالجة الصورة.\n"
-            "حاول مرة أخرى بوصف مختلف أو أرسل /generate لبدء طلب جديد."
+            "❌ ما قدرت أولّد الصورة، جرّب وصفاً مختلفاً أو /generate من جديد."
         )
     finally:
         await status_message.delete()

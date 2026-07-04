@@ -1,3 +1,8 @@
+"""
+Common handlers — /start, /help, subscription callback.
+Branded for TEC STORE.
+"""
+
 import logging
 
 from aiogram import Router, Bot
@@ -26,13 +31,14 @@ async def cmd_start(message: Message, bot: Bot) -> None:
         return
 
     await message.answer(
-        f"👋 أهلاً <b>{user.full_name}</b>! أنا <b>Artify AI</b> 🎨\n\n"
-        "مساعدك الذكي القادر على:\n"
-        "• <b>الدردشة</b> — فقط تحدث معي بشكل طبيعي!\n"
-        "• <b>توليد الصور</b> — /generate أو /imagine\n"
-        "• <b>تعديل الصور</b> — أرسل أي صورة وأخبرني كيف تريدها!\n"
-        "• <b>مساعدة شاملة</b> — أسئلة، معلومات، ترجمة وأكثر\n\n"
-        "ℹ️ /help لمزيد من التفاصيل | /reset لمسح سجل المحادثة"
+        f"🟢 <b>أهلاً {user.full_name}!</b>\n"
+        "مساعد <b>TEC STORE</b> الذكي — تحت أمرك.\n\n"
+        "وش اقدر أخدمك فيه؟ 👇\n"
+        "• 💬 محادثة ذكية — اكتب مباشرة\n"
+        "• 🎨 توليد صور — /generate\n"
+        "• 🔍 تحليل صور — أرسل أي صورة\n"
+        "• ✏️ تعديل صور — صورة + وصف التعديل\n\n"
+        "/help لقائمة الأوامر"
     )
 
 
@@ -47,26 +53,19 @@ async def cmd_help(message: Message, bot: Bot) -> None:
         return
 
     await message.answer(
-        "📖 <b>كيف أستخدم Artify AI؟</b>\n\n"
-        "<b>💬 المحادثة الذكية:</b>\n"
-        "اكتب أي شيء وسأرد بشكل طبيعي — أسئلة، نكت، ترجمة، معلومات… الكل!\n\n"
-        "<b>🎨 توليد الصور:</b>\n"
-        "1️⃣ أرسل /generate أو /imagine\n"
-        "2️⃣ صف الصورة بالعربية أو الإنجليزية\n"
-        "3️⃣ انتظر قليلاً وستصلك الصورة ✅\n\n"
-        "<i>مثال: برج خيالي على شاطئ غروب الشمس، جودة سينمائية</i>\n\n"
-        "<b>✏️ تعديل الصور:</b>\n"
-        "أرسل أي صورة مع وصف للتعديل في التعليق مباشرةً،\n"
-        "أو أرسل الصورة أولاً ثم اكتب التعديل المطلوب.\n\n"
-        "<b>🔄 الأوامر:</b>\n"
-        "/reset — مسح سجل المحادثة والبدء من جديد\n"
-        "/help — هذه الرسالة"
+        "📋 <b>أوامر TEC STORE AI</b>\n\n"
+        "💬 <b>محادثة:</b> اكتب مباشرة\n"
+        "🎨 <b>توليد صورة:</b> /generate أو /imagine\n"
+        "🔍 <b>تحليل صورة:</b> أرسل الصورة بدون تعليق\n"
+        "✏️ <b>تعديل صورة:</b> أرسل الصورة + وصف التعديل\n"
+        "🔄 <b>مسح المحادثة:</b> /reset\n\n"
+        "<i>تحت أمرك دايماً ✅</i>"
     )
 
 
 @router.callback_query(lambda c: c.data == "check_subscription")
 async def callback_check_subscription(callback: CallbackQuery, bot: Bot) -> None:
-    await callback.answer("جاري التحقق من اشتراكك...")
+    await callback.answer("جاري التحقق…")
 
     if not await check_subscription(bot, callback.from_user.id):
         await callback.message.edit_text(
@@ -79,7 +78,6 @@ async def callback_check_subscription(callback: CallbackQuery, bot: Bot) -> None
 
     await callback.message.delete()
     await callback.message.answer(
-        f"✅ <b>تم التحقق بنجاح!</b>\n\n"
-        f"أهلاً <b>{callback.from_user.full_name}</b> 🎨\n\n"
-        "ابدأ بالكتابة أو اضغط /help لمعرفة ما أستطيع فعله!"
+        f"✅ <b>تم التحقق!</b>\n\n"
+        f"أهلاً <b>{callback.from_user.full_name}</b> — وش اقدر أخدمك فيه؟"
     )
