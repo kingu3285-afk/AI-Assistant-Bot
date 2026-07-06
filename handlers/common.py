@@ -20,8 +20,8 @@ logger = logging.getLogger(__name__)
 router = Router(name="common_handler")
 
 # رابط تواصل الدعم الفني
-SUPPORT_USERNAME = "@Tec_store"
-SUPPORT_URL      = "https://t.me/Tec_store"
+SUPPORT_USERNAME = "@ax_7h"
+SUPPORT_URL      = "https://t.me/ax_7h"
 
 
 @router.message(CommandStart())
