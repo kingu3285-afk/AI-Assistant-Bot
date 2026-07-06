@@ -31,6 +31,7 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 from config import BOT_TOKEN, ADMIN_ID
 from aiogram.types import BotCommand, BotCommandScopeDefault
 from handlers import common, generate, admin, chat, sales
+from keep_alive import keep_alive
 
 
 # ── إعداد السجلات ──────────────────────────────────────────────────────────────
@@ -233,6 +234,10 @@ async def main() -> None:
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    logger.info("🌐 Web server شغّال على port %d", PORT)
+
+    # ── Keep-Alive thread (daemon) — يراقب /api/healthz كل 4 دقائق ──────────
+    keep_alive(PORT)
 
     watchdog  = asyncio.create_task(_connection_watchdog(bot))
     selfping  = asyncio.create_task(_self_ping(PORT))
