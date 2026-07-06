@@ -18,6 +18,7 @@ import logging
 import os
 import secrets
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 
 from aiohttp import web
@@ -179,10 +180,31 @@ async def main() -> None:
         await asyncio.Event().wait()
     finally:
         watchdog.cancel()
+        try:
+            await watchdog
+        except asyncio.CancelledError:
+            pass
+        await runner.cleanup()
+        await bot.session.close()
+        logging.getLogger(__name__).info("🧹 تم تنظيف الموارد.")
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("⛔ تم إيقاف البوت.")
+    _restart_delay = 5   # ثوانٍ أولية بين كل إعادة تشغيل
+    _max_delay     = 60  # حد أقصى للانتظار
+
+    while True:
+        try:
+            asyncio.run(main())
+            # إذا انتهى main() بشكل طبيعي (نادر) — أعد التشغيل
+            print("⚠️ main() انتهى — إعادة التشغيل...")
+        except KeyboardInterrupt:
+            print("⛔ تم إيقاف البوت.")
+            break
+        except Exception as _err:
+            print(f"💥 خطأ غير متوقع: {_err} — إعادة التشغيل بعد {_restart_delay}s")
+            time.sleep(_restart_delay)
+            _restart_delay = min(_restart_delay * 2, _max_delay)
+            continue
+        # إعادة تشغيل ناجحة — reset الـ delay
+        _restart_delay = 5
