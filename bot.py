@@ -134,9 +134,10 @@ async def _on_shutdown(bot: Bot) -> None:
     await bot.delete_webhook()
 
 
-# ── مراقب الاتصال ──────────────────────────────────────────────────────────────
+# ── مراقب الاتصال بـ Telegram ─────────────────────────────────────────────────
 
 async def _connection_watchdog(bot: Bot) -> None:
+    """يتحقق من اتصال Telegram كل 30 ثانية ويُعيد المحاولة عند الفشل."""
     logger = logging.getLogger(__name__ + ".watchdog")
     failures = 0
     while True:
@@ -153,6 +154,49 @@ async def _connection_watchdog(bot: Bot) -> None:
             if failures == 1:
                 await _notify_admin(bot, "⚠️ <b>انقطاع الاتصال</b> — يعيد المحاولة كل 5 ثوانٍ…")
             await asyncio.sleep(5)
+
+
+# ── Heartbeat داخلي — يُنشّط الخادم ذاتياً كل 5 دقائق ────────────────────────
+
+async def _self_ping(port: int) -> None:
+    """
+    Ping ذاتي لـ /api/healthz كل 5 دقائق عبر asyncio + aiohttp.
+
+    الهدف:
+      ١- إبقاء event loop نشطاً ومنع أي idle-timeout داخلي.
+      ٢- إبقاء اتصال aiohttp session دافئاً (warm connection).
+      ٣- كشف أي توقف مبكر في الـ HTTP server قبل أن تكتشفه جهة خارجية.
+
+    ملاحظة: على Replit Free يبقى الـ VM نشطاً طالما فيه اتصال Telegram مفتوح
+    (يعمل Webhook)؛ هذه الدالة تُضيف طبقة حماية إضافية.
+    """
+    logger  = logging.getLogger(__name__ + ".selfping")
+    url     = f"http://127.0.0.1:{port}/api/healthz"
+    interval = 5 * 60          # 5 دقائق
+    timeout  = aiohttp.ClientTimeout(total=10)
+    consecutive_failures = 0
+
+    await asyncio.sleep(15)    # انتظر حتى يبدأ الـ server
+
+    while True:
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as s:
+                async with s.get(url) as resp:
+                    if resp.status == 200:
+                        if consecutive_failures:
+                            logger.info("✅ Self-ping: الخادم عاد. فشل سابق: %d", consecutive_failures)
+                            consecutive_failures = 0
+                        else:
+                            logger.debug("💓 Self-ping OK — %s", url)
+                    else:
+                        raise ValueError(f"كود غير متوقع: {resp.status}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            consecutive_failures += 1
+            logger.warning("⚠️ Self-ping فشل #%d: %s", consecutive_failures, exc)
+
+        await asyncio.sleep(interval)
 
 
 # ── التطبيق الرئيسي ────────────────────────────────────────────────────────────
@@ -190,15 +234,18 @@ async def main() -> None:
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
 
-    watchdog = asyncio.create_task(_connection_watchdog(bot))
+    watchdog  = asyncio.create_task(_connection_watchdog(bot))
+    selfping  = asyncio.create_task(_self_ping(PORT))
+
     try:
         await asyncio.Event().wait()
     finally:
-        watchdog.cancel()
-        try:
-            await watchdog
-        except asyncio.CancelledError:
-            pass
+        for task in (watchdog, selfping):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         await runner.cleanup()
         await bot.session.close()
         logging.getLogger(__name__).info("🧹 تم تنظيف الموارد.")
