@@ -29,7 +29,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 from config import BOT_TOKEN, ADMIN_ID
-from handlers import common, generate, admin, chat
+from aiogram.types import BotCommand, BotCommandScopeDefault
+from handlers import common, generate, admin, chat, sales
 
 
 # ── إعداد السجلات ──────────────────────────────────────────────────────────────
@@ -106,6 +107,19 @@ async def _on_startup(bot: Bot) -> None:
     else:
         logger.warning("⚠️ لا يوجد Webhook URL — تأكد من ضبط متغيرات البيئة.")
 
+    # ── قائمة الأوامر تظهر في تليجرام ─────────────────────────────────────────
+    await bot.set_my_commands(
+        [
+            BotCommand(command="start",    description="🏠 ابدأ من هنا"),
+            BotCommand(command="menu",     description="🛒 خدمات TEC STORE والأسعار"),
+            BotCommand(command="help",     description="🆘 التواصل مع الدعم الفني"),
+            BotCommand(command="generate", description="🎨 توليد صورة بالذكاء الاصطناعي"),
+            BotCommand(command="reset",    description="🔄 مسح سجل المحادثة"),
+        ],
+        scope=BotCommandScopeDefault(),
+    )
+    logger.info("✅ تم تسجيل قائمة الأوامر في تليجرام.")
+
     await _notify_admin(
         bot,
         f"🟢 <b>TEC STORE AI — تم التشغيل</b>\n"
@@ -152,6 +166,7 @@ async def main() -> None:
 
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(admin.router)
+    dp.include_router(sales.router)   # قبل generate عشان SalesStates.waiting_for_receipt تأخذ الأولوية
     dp.include_router(common.router)
     dp.include_router(generate.router)
     dp.include_router(chat.router)
